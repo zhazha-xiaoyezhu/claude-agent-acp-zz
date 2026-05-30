@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { resolveSettings } from "@anthropic-ai/claude-agent-sdk";
-import { claudeCliPath, runAcp, stripClaudeCommandArgs } from "./acp-agent.js";
+import { claudeCliPath, runAcp } from "./acp-agent.js";
 
 const HELP_TEXT = `Usage: claude-agent-acp-zz [options]
 
@@ -15,24 +15,42 @@ Options:
       --hide-claude-auth         Hide Claude auth methods from ACP initialization
 
 Environment:
-  CLAUDE_AGENT_ACP_CLAUDE_COMMAND  Override the Claude command when --claude-command is not set
-  CLAUDE_CODE_EXECUTABLE           Override the Claude native executable path
-  CLAUDE_CONFIG_DIR                Override the Claude config directory
-
-Examples:
-  claude-agent-acp-zz
-  claude-agent-acp-zz --cli --version
-  claude-agent-acp-zz --claude-command myclaude-haha
+  CLAUDE_CODE_EXECUTABLE         Override the Claude native executable path
+  CLAUDE_CONFIG_DIR              Override the Claude config directory
 `;
+
+function stripClaudeCommandArgs(argv: string[]): { args: string[]; command?: string } {
+  const stripped: string[] = [];
+  let command: string | undefined;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--claude-command") {
+      command = argv[i + 1]?.trim() || command;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--claude-command=")) {
+      command = arg.slice("--claude-command=".length).trim() || command;
+      continue;
+    }
+    stripped.push(arg);
+  }
+  return { args: stripped, command };
+}
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.stdout.write(HELP_TEXT);
   process.exit(0);
 }
 
+const parsed = stripClaudeCommandArgs(process.argv.slice(2));
+if (parsed.command) {
+  process.env.CLAUDE_CODE_EXECUTABLE = parsed.command;
+}
+
 if (process.argv.includes("--cli")) {
   const { spawn } = await import("node:child_process");
-  const args = stripClaudeCommandArgs(process.argv.slice(2)).filter((arg) => arg !== "--cli");
+  const args = parsed.args.filter((arg) => arg !== "--cli");
   const child = spawn(await claudeCliPath(), args, { stdio: "inherit" });
 
   const signals =

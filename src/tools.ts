@@ -909,7 +909,6 @@ export const createPostToolUseHook =
     logger: Logger = console,
     options?: {
       onEnterPlanMode?: () => Promise<void>;
-      onMissingPostToolUseHook?: (toolUseID: string, input: any) => Promise<void>;
     },
   ): HookCallback =>
   async (input: any, toolUseID: string | undefined): Promise<{ continue: boolean }> => {
@@ -925,11 +924,7 @@ export const createPostToolUseHook =
           await onPostToolUseHook(toolUseID, input.tool_input, input.tool_response);
           delete toolUseCallbacks[toolUseID]; // Cleanup after execution
         } else {
-          if (options?.onMissingPostToolUseHook) {
-            await options.onMissingPostToolUseHook(toolUseID, input);
-          } else {
-            logger.error(`No onPostToolUseHook found for tool use ID: ${toolUseID}`);
-          }
+          logger.error(`No onPostToolUseHook found for tool use ID: ${toolUseID}`);
           delete toolUseCallbacks[toolUseID];
         }
       }
