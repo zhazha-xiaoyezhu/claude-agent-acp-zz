@@ -168,6 +168,8 @@ type Session = {
   /** Accumulated task list for the session, keyed by task ID. Task IDs are
    *  per-session, so this state must not be shared across sessions. */
   taskState: TaskState;
+  /** Gateway auth captured for this session only. */
+  gatewayAuthRequest?: GatewayAuthRequest;
 };
 
 /** Compute a stable fingerprint of the session-defining params so we can
@@ -284,25 +286,6 @@ export type ToolUseCache = {
   };
 };
 
-export function claudeCommandArgs(argv = process.argv.slice(2)): string[] {
-  const forwarded: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === CLAUDE_COMMAND_ARG) {
-      const value = argv[i + 1];
-      if (value) {
-        forwarded.push(arg, value);
-        i += 1;
-      }
-      continue;
-    }
-    if (arg.startsWith(`${CLAUDE_COMMAND_ARG}=`)) {
-      forwarded.push(arg);
-    }
-  }
-  return forwarded;
-}
-
 export function stripClaudeCommandArgs(argv: string[]): string[] {
   const stripped: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -374,6 +357,10 @@ export async function claudeCliPath(): Promise<string> {
   if (process.env.CLAUDE_CODE_EXECUTABLE) {
     return process.env.CLAUDE_CODE_EXECUTABLE;
   }
+  return await resolveVendoredNativeClaudeCliPath();
+}
+
+async function resolveVendoredNativeClaudeCliPath(): Promise<string> {
   // The SDK's CLI is a native binary shipped as a platform-specific optional
   // dependency of @anthropic-ai/claude-agent-sdk. Resolve via a require bound
   // to the SDK so nested installs are found even when npm doesn't hoist.
@@ -408,6 +395,30 @@ export async function claudeCliPath(): Promise<string> {
     `Claude native binary not found for ${process.platform}-${process.arch}. ` +
       `Reinstall @anthropic-ai/claude-agent-sdk without --omit=optional, or set CLAUDE_CODE_EXECUTABLE.`,
   );
+}
+
+function isWindowsNpmClaudeShim(command: string): boolean {
+  if (process.platform !== "win32") return false;
+  const value = command.trim().toLowerCase();
+  return (
+    value === "claude" ||
+    value === "claude.cmd" ||
+    value.endsWith("\\claude.cmd") ||
+    value.endsWith("/claude.cmd")
+  );
+}
+
+async function resolveSessionClaudeExecutablePath(): Promise<string> {
+  if (process.env.CLAUDE_CODE_EXECUTABLE) {
+    return process.env.CLAUDE_CODE_EXECUTABLE;
+  }
+
+  const commandOverride = claudeCommandOverride();
+  if (commandOverride && isWindowsNpmClaudeShim(commandOverride)) {
+    return await resolveVendoredNativeClaudeCliPath();
+  }
+
+  return await claudeCliPath();
 }
 
 function isMuslLibc(): boolean {
@@ -580,7 +591,7 @@ export class ClaudeAcpAgent implements Agent {
   backgroundTerminals: { [key: string]: BackgroundTerminal } = {};
   clientCapabilities?: ClientCapabilities;
   logger: Logger;
-  gatewayAuthRequest?: GatewayAuthRequest;
+  pendingGatewayAuthRequest?: GatewayAuthRequest;
 
   constructor(client: AgentSideConnection, logger?: Logger) {
     this.sessions = {};
@@ -640,7 +651,7 @@ export class ClaudeAcpAgent implements Agent {
         name: "Log in with Claude",
         id: "claude-login",
         type: "terminal",
-        args: [...claudeCommandArgs(), "--cli"],
+        args: ["--cli"],
       };
 
       if (supportsMetaTerminalAuth) {
@@ -662,7 +673,7 @@ export class ClaudeAcpAgent implements Agent {
         name: "Claude Subscription",
         id: "claude-ai-login",
         type: "terminal",
-        args: [...claudeCommandArgs(), "--cli", "auth", "login", "--claudeai"],
+        args: ["--cli", "auth", "login", "--claudeai"],
       };
 
       const consoleLoginMethod: AuthMethod = {
@@ -670,7 +681,7 @@ export class ClaudeAcpAgent implements Agent {
         name: "Anthropic Console",
         id: "console-login",
         type: "terminal",
-        args: [...claudeCommandArgs(), "--cli", "auth", "login", "--console"],
+        args: ["--cli", "auth", "login", "--console"],
       };
 
       if (supportsMetaTerminalAuth) {
@@ -812,7 +823,7 @@ export class ClaudeAcpAgent implements Agent {
 
   async authenticate(_params: AuthenticateRequest): Promise<void> {
     if (_params.methodId === "gateway" || _params.methodId === "gateway-bedrock") {
-      this.gatewayAuthRequest = _params as GatewayAuthRequest;
+      this.pendingGatewayAuthRequest = _params as GatewayAuthRequest;
       return;
     }
     throw new Error("Method not implemented.");
@@ -870,6 +881,7 @@ export class ClaudeAcpAgent implements Agent {
 
     session.promptRunning = true;
     let handedOff = false;
+    let errored = false;
     let stopReason: StopReason = "end_turn";
 
     try {
@@ -953,8 +965,51 @@ export class ClaudeAcpAgent implements Agent {
               }
               case "session_state_changed": {
                 if (message.state === "idle") {
+                  if (session.cancelled) {
+                    stopReason = "cancelled";
+                  }
                   return { stopReason, usage: sessionUsage(session) };
                 }
+                break;
+              }
+              case "memory_recall": {
+                const isSynthesis = message.mode === "synthesize";
+                const locations = isSynthesis
+                  ? []
+                  : message.memories.map((m) => ({ path: m.path }));
+                const content = isSynthesis
+                  ? message.memories
+                      .filter(
+                        (m): m is (typeof message.memories)[number] & { content: string } =>
+                          typeof m.content === "string",
+                      )
+                      .map((m) => ({
+                        type: "content" as const,
+                        content: { type: "text" as const, text: m.content },
+                      }))
+                  : [];
+                const count = message.memories.length;
+                const title = isSynthesis
+                  ? "Recalled synthesized memory"
+                  : `Recalled ${count} ${count === 1 ? "memory" : "memories"}`;
+                await this.client.sessionUpdate({
+                  sessionId: message.session_id,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: message.uuid,
+                    title,
+                    kind: "read",
+                    status: "completed",
+                    ...(locations.length > 0 && { locations }),
+                    ...(content.length > 0 && { content }),
+                    _meta: {
+                      claudeCode: {
+                        toolName: "memory_recall",
+                        toolResponse: { mode: message.mode },
+                      },
+                    } satisfies ToolUpdateMeta,
+                  },
+                });
                 break;
               }
               case "hook_started":
@@ -967,7 +1022,6 @@ export class ClaudeAcpAgent implements Agent {
               case "task_updated":
               case "elicitation_complete":
               case "plugin_install":
-              case "memory_recall":
               case "notification":
               case "api_retry":
               case "mirror_error":
@@ -1312,6 +1366,34 @@ export class ClaudeAcpAgent implements Agent {
       }
       throw new Error("Session did not end in result");
     } catch (error) {
+      errored = true;
+      // A failed turn typically leaves a trailing `session_state_changed: idle`
+      // (and possibly more) in the query iterator. If we don't drain it here,
+      // the next prompt's first `query.next()` consumes that stale idle and
+      // short-circuits to end_turn with zero usage
+      // Bounded so a misbehaving SDK can't hang the next prompt indefinitely.
+      try {
+        await session.query.interrupt();
+        const MAX_DRAIN = 100;
+        for (let i = 0; i < MAX_DRAIN; i++) {
+          const { value: m, done } = await session.query.next();
+          if (done || !m) break;
+          if (m.type === "system" && m.subtype === "session_state_changed" && m.state === "idle") {
+            break;
+          }
+          if (i === MAX_DRAIN - 1) {
+            this.logger.error(
+              `Session ${params.sessionId}: drained ${MAX_DRAIN} messages after error without observing idle`,
+            );
+          }
+        }
+      } catch (drainErr) {
+        this.logger.error(
+          `Session ${params.sessionId}: failed to drain query after prompt error:`,
+          drainErr,
+        );
+      }
+
       if (error instanceof RequestError || !(error instanceof Error)) {
         throw error;
       }
@@ -1336,10 +1418,19 @@ export class ClaudeAcpAgent implements Agent {
     } finally {
       if (!handedOff) {
         session.promptRunning = false;
-        // This usually should not happen, but in case the loop finishes
-        // without claude sending all message replays, we resolve the
-        // next pending prompt call to ensure no prompts get stuck.
-        if (session.pendingMessages.size > 0) {
+        if (errored) {
+          // The query stream was just drained — handing pending prompts off
+          // onto it would let them race with the recovery. Cancel them so
+          // each waiting prompt() returns stopReason: "cancelled" and the
+          // client can decide whether to retry.
+          for (const pending of session.pendingMessages.values()) {
+            pending.resolve(true);
+          }
+          session.pendingMessages.clear();
+        } else if (session.pendingMessages.size > 0) {
+          // This usually should not happen, but in case the loop finishes
+          // without claude sending all message replays, we resolve the
+          // next pending prompt call to ensure no prompts get stuck.
           const next = [...session.pendingMessages.entries()].sort(
             (a, b) => a[1].order - b[1].order,
           )[0];
@@ -1584,34 +1675,6 @@ export class ClaudeAcpAgent implements Agent {
           behavior: "deny",
           message: "Session not found",
         };
-      }
-
-      if (toolUseID) {
-        registerHookCallback(toolUseID, {
-          onPostToolUseHook: async (hookToolUseId, _hookToolInput, toolResponse) => {
-            const cachedToolUse = this.toolUseCache[hookToolUseId];
-            const resolvedToolName = cachedToolUse?.name ?? toolName;
-            const editDiff =
-              resolvedToolName === "Edit" || resolvedToolName === "Write"
-                ? toolUpdateFromDiffToolResponse(toolResponse)
-                : {};
-
-            await this.client.sessionUpdate({
-              sessionId,
-              update: {
-                _meta: {
-                  claudeCode: {
-                    toolResponse,
-                    toolName: resolvedToolName,
-                  },
-                },
-                toolCallId: hookToolUseId,
-                sessionUpdate: "tool_call_update",
-                ...editDiff,
-              },
-            });
-          },
-        });
       }
 
       if (toolName === "ExitPlanMode") {
@@ -1859,7 +1922,7 @@ export class ClaudeAcpAgent implements Agent {
         typeof newEffortOpt?.currentValue === "string" ? newEffortOpt.currentValue : undefined;
       if (newEffort !== currentEffort) {
         await session.query.applyFlagSettings({
-          effortLevel: newEffort as Settings["effortLevel"],
+          effortLevel: toSdkEffortLevel(newEffort),
         });
       }
 
@@ -1884,7 +1947,7 @@ export class ClaudeAcpAgent implements Agent {
       );
       if (configId === "effort") {
         await session.query.applyFlagSettings({
-          effortLevel: value as Settings["effortLevel"],
+          effortLevel: toSdkEffortLevel(value),
         });
       }
     }
@@ -1898,6 +1961,7 @@ export class ClaudeAcpAgent implements Agent {
     _meta?: NewSessionRequest["_meta"];
   }): Promise<NewSessionResponse> {
     const existingSession = this.sessions[params.sessionId];
+    const gatewayAuthRequest = existingSession?.gatewayAuthRequest ?? this.pendingGatewayAuthRequest;
     if (existingSession) {
       const fingerprint = computeSessionFingerprint(params);
       if (fingerprint === existingSession.sessionFingerprint) {
@@ -1924,6 +1988,7 @@ export class ClaudeAcpAgent implements Agent {
       },
       {
         resume: params.sessionId,
+        gatewayAuthRequest,
       },
     );
 
@@ -1937,7 +2002,11 @@ export class ClaudeAcpAgent implements Agent {
 
   private async createSession(
     params: NewSessionRequest,
-    creationOpts: { resume?: string; forkSession?: boolean } = {},
+    creationOpts: {
+      resume?: string;
+      forkSession?: boolean;
+      gatewayAuthRequest?: GatewayAuthRequest;
+    } = {},
   ): Promise<NewSessionResponse> {
     // We want to create a new session id unless it is resume,
     // but not resume + forkSession.
@@ -1949,6 +2018,7 @@ export class ClaudeAcpAgent implements Agent {
     } else {
       sessionId = randomUUID();
     }
+    const sessionGatewayAuthRequest = creationOpts.gatewayAuthRequest;
 
     const input = new Pushable<SDKUserMessage>();
 
@@ -2055,9 +2125,9 @@ export class ClaudeAcpAgent implements Agent {
           },
         }),
       env: {
+        ...createEnvForGateway(sessionGatewayAuthRequest),
         ...process.env,
         ...userProvidedOptions?.env,
-        ...createEnvForGateway(this.gatewayAuthRequest),
         // Opt-in to session state events like when the agent is idle
         CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       },
@@ -2070,7 +2140,7 @@ export class ClaudeAcpAgent implements Agent {
       allowDangerouslySkipPermissions: ALLOW_BYPASS,
       permissionMode,
       canUseTool: this.canUseTool(sessionId),
-      pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE ?? (await claudeCliPath()),
+      pathToClaudeCodeExecutable: await resolveSessionClaudeExecutablePath(),
       extraArgs: {
         ...userProvidedOptions?.extraArgs,
         "replay-user-messages": "",
@@ -2093,30 +2163,6 @@ export class ClaudeAcpAgent implements Agent {
                     },
                   });
                   await this.updateConfigOption(sessionId, "mode", "plan");
-                },
-                onMissingPostToolUseHook: async (toolUseId, input) => {
-                  const toolName =
-                    typeof input?.tool_name === "string" ? input.tool_name : "Unknown";
-                  const toolResponse = input?.tool_response;
-                  const editDiff =
-                    toolName === "Edit" || toolName === "Write"
-                      ? toolUpdateFromDiffToolResponse(toolResponse)
-                      : {};
-
-                  await this.client.sessionUpdate({
-                    sessionId,
-                    update: {
-                      _meta: {
-                        claudeCode: {
-                          toolResponse,
-                          toolName,
-                        },
-                      },
-                      toolCallId: toolUseId,
-                      sessionUpdate: "tool_call_update",
-                      ...editDiff,
-                    },
-                  });
                 },
               }),
             ],
@@ -2209,7 +2255,7 @@ export class ClaudeAcpAgent implements Agent {
     if (
       shouldHideClaudeAuth() &&
       initializationResult.account.subscriptionType &&
-      !this.gatewayAuthRequest
+      !sessionGatewayAuthRequest
     ) {
       throw RequestError.authRequired(
         undefined,
@@ -2227,7 +2273,13 @@ export class ClaudeAcpAgent implements Agent {
       ? applyAvailableModelsAllowlist(initializationResult.models, settingsAvailableModels)
       : initializationResult.models;
 
-    const models = await getAvailableModels(q, allowedModels, settingsManager, this.logger);
+    const models = await getAvailableModels(
+      q,
+      allowedModels,
+      initializationResult.models,
+      settingsManager,
+      this.logger,
+    );
 
     // Gate `auto` (and future model-specific modes) on the resolved model's
     // `ModelInfo`. See `buildAvailableModes` for the canonical SDK signal.
@@ -2278,7 +2330,11 @@ export class ClaudeAcpAgent implements Agent {
 
     // Apply the initial effort level to the SDK so it matches the UI default
     const initialEffort = configOptions.find((o) => o.id === "effort");
-    if (initialEffort && typeof initialEffort.currentValue === "string") {
+    if (
+      initialEffort &&
+      typeof initialEffort.currentValue === "string" &&
+      initialEffort.currentValue !== "default"
+    ) {
       await q.applyFlagSettings({
         effortLevel: initialEffort.currentValue as Settings["effortLevel"],
       });
@@ -2309,7 +2365,12 @@ export class ClaudeAcpAgent implements Agent {
       contextWindowSize:
         inferContextWindowFromModel(models.currentModelId) ?? DEFAULT_CONTEXT_WINDOW,
       taskState,
+      gatewayAuthRequest: sessionGatewayAuthRequest,
     };
+
+    if (sessionGatewayAuthRequest === this.pendingGatewayAuthRequest) {
+      this.pendingGatewayAuthRequest = undefined;
+    }
 
     return {
       sessionId,
@@ -2474,6 +2535,16 @@ function buildAvailableModes(modelInfo: ModelInfo | undefined): SessionModeState
   return modes;
 }
 
+// Translate a UI effort value into the flag-layer payload. The SDK
+// shallow-merges `applyFlagSettings`, drops `undefined` during JSON transport,
+// and only clears a key when an explicit `null` is sent — see
+// `applyFlagSettings` in @anthropic-ai/claude-agent-sdk. Mapping both the
+// `"default"` sentinel and `undefined` (effort option absent for the model) to
+// `null` ensures any previously-applied flag is actually cleared.
+function toSdkEffortLevel(value: string | undefined): Settings["effortLevel"] | null {
+  return value === undefined || value === "default" ? null : (value as Settings["effortLevel"]);
+}
+
 function buildConfigOptions(
   modes: SessionModeState,
   models: SessionModelState,
@@ -2516,25 +2587,20 @@ function buildConfigOptions(
     : [];
 
   if (supportedLevels.length > 0) {
-    const effortOptions = supportedLevels.map((level) => ({
-      value: level,
-      name: level
-        .split(/[_-]/)
-        .map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part))
-        .join(" "),
-    }));
+    const effortOptions = [
+      { value: "default", name: "Default" },
+      ...supportedLevels.map((level) => ({
+        value: level,
+        name: level
+          .split(/[_-]/)
+          .map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part))
+          .join(" "),
+      })),
+    ];
 
-    // Keep the current level if valid, otherwise prefer xhigh (Claude Code's
-    // recommended default for capable models), then high (the API default).
-    const includes = (l: string) => (supportedLevels as string[]).includes(l);
+    const includes = (l: string) => l === "default" || (supportedLevels as string[]).includes(l);
     const validEffort =
-      currentEffortLevel && includes(currentEffortLevel)
-        ? currentEffortLevel
-        : includes("xhigh")
-          ? "xhigh"
-          : includes("high")
-            ? "high"
-            : supportedLevels[0];
+      currentEffortLevel && includes(currentEffortLevel) ? currentEffortLevel : "default";
 
     options.push({
       id: "effort",
@@ -2553,6 +2619,27 @@ function buildConfigOptions(
 // Claude Code CLI persists display strings like "opus[1m]" in settings,
 // but the SDK model list uses IDs like "claude-opus-4-6-1m".
 const MODEL_CONTEXT_HINT_PATTERN = /\[(\d+m)\]$/i;
+
+// Captures a model family version such as `4-6` or `4.7` so we can keep
+// `claude-opus-4-6` from being copied onto the SDK's `opus` alias when that
+// alias currently resolves to a different family version (e.g. Opus 4.7).
+const MODEL_FAMILY_VERSION_PATTERN = /\b(\d+)[-.](\d+)\b/;
+
+function extractModelFamilyVersion(s: string): string | null {
+  const match = s.match(MODEL_FAMILY_VERSION_PATTERN);
+  return match ? `${match[1]}.${match[2]}` : null;
+}
+
+function modelVersionsCompatible(preference: string, candidate: ModelInfo): boolean {
+  const preferred = extractModelFamilyVersion(preference);
+  if (!preferred) return true;
+  const candidateVersion =
+    extractModelFamilyVersion(candidate.value) ??
+    extractModelFamilyVersion(candidate.displayName) ??
+    extractModelFamilyVersion(candidate.description);
+  if (!candidateVersion) return true;
+  return preferred === candidateVersion;
+}
 
 function tokenizeModelPreference(model: string): { tokens: string[]; contextHint?: string } {
   const lower = model.trim().toLowerCase();
@@ -2600,6 +2687,7 @@ function resolveModelPreference(models: ModelInfo[], preference: string): ModelI
 
   // Substring match
   const includesMatch = models.find((model) => {
+    if (!modelVersionsCompatible(trimmed, model)) return false;
     const value = model.value.toLowerCase();
     const display = model.displayName.toLowerCase();
     return value.includes(lower) || display.includes(lower) || lower.includes(value);
@@ -2613,6 +2701,7 @@ function resolveModelPreference(models: ModelInfo[], preference: string): ModelI
   let bestMatch: ModelInfo | null = null;
   let bestScore = 0;
   for (const model of models) {
+    if (!modelVersionsCompatible(trimmed, model)) continue;
     const score = scoreModelMatch(model, tokens, contextHint);
     if (0 < score && (!bestMatch || bestScore < score)) {
       bestMatch = model;
@@ -2688,12 +2777,14 @@ function applyAvailableModelsAllowlist(sdkModels: ModelInfo[], allowlist: string
 async function getAvailableModels(
   query: Query,
   models: ModelInfo[],
+  sdkModels: ModelInfo[],
   settingsManager: SettingsManager,
   logger: Logger,
 ): Promise<SessionModelState> {
   const settings = settingsManager.getSettings();
 
   let currentModel = models[0];
+  let resolvedFromInput: string | undefined;
 
   // Model priority (highest to lowest):
   // 1. ANTHROPIC_MODEL environment variable
@@ -2703,15 +2794,33 @@ async function getAvailableModels(
     const match = resolveModelPreference(models, process.env.ANTHROPIC_MODEL);
     if (match) {
       currentModel = match;
+      resolvedFromInput = process.env.ANTHROPIC_MODEL;
     }
-  } else {
+  } else if (typeof settings.model === "string") {
     const match = resolveSettingsModel(models, settings.model, logger);
     if (match) {
       currentModel = match;
+      resolvedFromInput = settings.model;
     }
   }
 
-  await query.setModel(currentModel.value);
+  // Skip the setModel round-trip when we can prove the SDK has already landed
+  // on the same model. Two cases qualify:
+  //  (a) No override applied — currentModel stayed at models[0]; the SDK is on
+  //      its own default and we have nothing to sync.
+  //  (b) The resolver returned the user's input verbatim AND that value exists
+  //      in the SDK's original model list — meaning no fuzzy match or
+  //      allowlist rewrite was involved, and the SDK (which reads the same
+  //      ANTHROPIC_MODEL / settings.json) will have arrived at the same entry.
+  // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
+  // setModel call so we don't drift from the user's intended pin.
+  const sdkSawSameValue = sdkModels.some((m) => m.value === currentModel.value);
+  const skipSetModel =
+    resolvedFromInput === undefined ||
+    (currentModel.value === resolvedFromInput && sdkSawSameValue);
+  if (!skipSetModel) {
+    await query.setModel(currentModel.value);
+  }
 
   return {
     availableModels: models.map((model) => ({
@@ -2725,6 +2834,7 @@ async function getAvailableModels(
 
 function getAvailableSlashCommands(commands: SlashCommand[]): AvailableCommand[] {
   const UNSUPPORTED_COMMANDS = [
+    "clear",
     "cost",
     "keybindings-help",
     "login",
